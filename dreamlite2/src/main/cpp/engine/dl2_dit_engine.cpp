@@ -1,0 +1,809 @@
+#include "dl2_dit_engine.h"
+#include "dl2_math.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace dl2 {
+
+namespace {
+
+static double nowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static bool preadAll(int fd, void* dst, size_t bytes, off_t offset) {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t n = pread(fd, p + done, bytes - done, offset + (off_t)done);
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static void evictPageCache(int fd, off_t offset, off_t len) {
+#if defined(__linux__) || defined(__ANDROID__)
+    posix_fadvise(fd, offset, len, POSIX_FADV_DONTNEED);
+#else
+    (void)fd; (void)offset; (void)len;
+#endif
+}
+
+static void layerNormNoAffine(const float* x, float* y, int N, int D, float eps) {
+    for (int i = 0; i < N; ++i) {
+        const float* xi = x + (size_t)i * D;
+        float* yi = y + (size_t)i * D;
+        float mean = 0.0f;
+        for (int d = 0; d < D; ++d) mean += xi[d];
+        mean /= (float)D;
+        float var = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            float diff = xi[d] - mean;
+            var += diff * diff;
+        }
+        float inv = 1.0f / std::sqrt(var / (float)D + eps);
+        for (int d = 0; d < D; ++d) yi[d] = (xi[d] - mean) * inv;
+    }
+}
+
+static void rmsNorm1D(float* x, const float* weight, int N, int D, float eps) {
+    for (int i = 0; i < N; ++i) {
+        float* xi = x + (size_t)i * D;
+        float ss = 0.0f;
+        for (int d = 0; d < D; ++d) ss += xi[d] * xi[d];
+        float inv = 1.0f / std::sqrt(ss / (float)D + eps);
+        for (int d = 0; d < D; ++d) xi[d] *= inv * weight[d];
+    }
+}
+
+static void applyRopeInPlace(float* q, float* k, const float* cos_tbl, const float* sin_tbl,
+                             int tokens, int heads, int hd) {
+    const int half = hd / 2;
+    for (int t = 0; t < tokens; ++t) {
+        const float* c = cos_tbl + (size_t)t * hd;
+        const float* s = sin_tbl + (size_t)t * hd;
+        for (int h = 0; h < heads; ++h) {
+            float* qh = q + ((size_t)t * heads + h) * hd;
+            float* kh = k + ((size_t)t * heads + h) * hd;
+            for (int d = 0; d < half; ++d) {
+                float q0 = qh[d], q1 = qh[d + half];
+                qh[d]        = q0 * c[d] - q1 * s[d];
+                qh[d + half] = q1 * c[d + half] + q0 * s[d + half];
+                float k0 = kh[d], k1 = kh[d + half];
+                kh[d]        = k0 * c[d] - k1 * s[d];
+                kh[d + half] = k1 * c[d + half] + k0 * s[d + half];
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool Dl2DitEngine::load(const std::string& asft_path, GemmBackend* backend, bool verbose) {
+    unload();
+    backend_ = backend;
+    fd_ = open(asft_path.c_str(), O_RDONLY);
+    if (fd_ < 0) {
+        fprintf(stderr, "[Dl2DitEngine] Failed to open %s\n", asft_path.c_str());
+        return false;
+    }
+    if (!preadAll(fd_, &hdr_, sizeof(hdr_), 0) || std::memcmp(hdr_.magic, "ASFTDL2D", 8) != 0) {
+        fprintf(stderr, "[Dl2DitEngine] Invalid ASFTDL2D header in %s\n", asft_path.c_str());
+        unload();
+        return false;
+    }
+
+    std::vector<Dl2GlobalEntry> entries(hdr_.num_globals);
+    if (!preadAll(fd_, entries.data(), entries.size() * sizeof(Dl2GlobalEntry), (off_t)hdr_.global_toc_offset)) {
+        unload();
+        return false;
+    }
+    globals_.clear();
+    for (const auto& e : entries) {
+        GlobalTensor gt{e.dtype, e.ndim, {e.shape[0], e.shape[1], e.shape[2], e.shape[3]}, e.offset, e.nbytes};
+        globals_[std::string(e.name)] = gt;
+    }
+    layer_buf_.resize((size_t)hdr_.layer_stride);
+
+    if (verbose) {
+        printf("[Dl2DitEngine] Loaded %s (W16A16, %u layers, dim=%u, stride=%.2f MiB, %u globals, backend=%s)\n",
+               asft_path.c_str(), hdr_.num_layers, hdr_.dim, hdr_.layer_stride / 1048576.0,
+               hdr_.num_globals, backend_ ? backend_->activeBackendName().c_str() : "none");
+    }
+    return true;
+}
+
+void Dl2DitEngine::unload() {
+    if (fd_ >= 0) { close(fd_); fd_ = -1; }
+    globals_.clear();
+    layer_buf_.clear();
+    layer_buf_.shrink_to_fit();
+    backend_ = nullptr;
+}
+
+bool Dl2DitEngine::loadGlobalF32(const std::string& name, std::vector<float>& out) const {
+    auto it = globals_.find(name);
+    if (it == globals_.end()) return false;
+    const auto& gt = it->second;
+    if (gt.dtype == 0) {
+        out.resize(gt.nbytes / 4);
+        return preadAll(fd_, out.data(), (size_t)gt.nbytes, (off_t)gt.offset);
+    } else if (gt.dtype == 1) {
+        std::vector<uint16_t> tmp(gt.nbytes / 2);
+        if (!preadAll(fd_, tmp.data(), (size_t)gt.nbytes, (off_t)gt.offset)) return false;
+        out.resize(tmp.size());
+        for (size_t i = 0; i < tmp.size(); ++i) out[i] = fp16ToFp32(tmp[i]);
+        return true;
+    }
+    return false;
+}
+
+bool Dl2DitEngine::loadGlobalFp16(const std::string& name, std::vector<uint16_t>& out) const {
+    auto it = globals_.find(name);
+    if (it == globals_.end()) return false;
+    const auto& gt = it->second;
+    if (gt.dtype == 1) {
+        out.resize(gt.nbytes / 2);
+        return preadAll(fd_, out.data(), (size_t)gt.nbytes, (off_t)gt.offset);
+    } else if (gt.dtype == 0) {
+        std::vector<float> tmp(gt.nbytes / 4);
+        if (!preadAll(fd_, tmp.data(), (size_t)gt.nbytes, (off_t)gt.offset)) return false;
+        out.resize(tmp.size());
+        for (size_t i = 0; i < tmp.size(); ++i) out[i] = fp32ToFp16(tmp[i]);
+        return true;
+    }
+    return false;
+}
+
+void Dl2DitEngine::computeSinusoidalTimestep(float t_val, int dim, std::vector<float>& out) const {
+    // Diffusers Timesteps(num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=0)
+    const int half = dim / 2;
+    out.resize(dim);
+    const float log_max = std::log(10000.0f);
+    for (int i = 0; i < half; ++i) {
+        float exponent = -log_max * (float)i / (float)half;
+        float freq = std::exp(exponent);
+        float arg = t_val * freq;
+        out[i]        = std::cos(arg);
+        out[i + half] = std::sin(arg);
+    }
+}
+
+void Dl2DitEngine::runConv1x1(const std::vector<float>& x, int Cin, int Cout, int H, int W,
+                              const std::string& prefix, std::vector<float>& out) {
+    std::vector<uint16_t> w_h;
+    std::vector<float> b;
+    loadGlobalFp16(prefix + ".weight", w_h);
+    bool has_b = loadGlobalF32(prefix + ".bias", b);
+    const int HW = H * W;
+    // Transpose [Cin, HW] -> [HW, Cin]
+    std::vector<float> x_hwc((size_t)HW * Cin);
+    for (int c = 0; c < Cin; ++c)
+        for (int p = 0; p < HW; ++p)
+            x_hwc[(size_t)p * Cin + c] = x[(size_t)c * HW + p];
+
+    std::vector<float> y_hwc((size_t)HW * Cout);
+    backend_->linearFp16(x_hwc.data(), w_h.data(), has_b ? b.data() : nullptr, y_hwc.data(), HW, Cout, Cin);
+
+    out.resize((size_t)Cout * HW);
+    for (int c = 0; c < Cout; ++c)
+        for (int p = 0; p < HW; ++p)
+            out[(size_t)c * HW + p] = y_hwc[(size_t)p * Cout + c];
+}
+
+void Dl2DitEngine::runConv2x2Stride2(const std::vector<float>& x, int Cin, int Cout, int H, int W,
+                                      const std::string& prefix, std::vector<float>& out) {
+    std::vector<uint16_t> w_h;
+    std::vector<float> b;
+    loadGlobalFp16(prefix + ".weight", w_h);
+    bool has_b = loadGlobalF32(prefix + ".bias", b);
+    const int H2 = H / 2, W2 = W / 2, HW2 = H2 * W2;
+    const int K = Cin * 4;
+    // im2col: [HW2, Cin*4] matching Conv2d weight layout [Cout, Cin, 2, 2]
+    std::vector<float> col((size_t)HW2 * K);
+    for (int y = 0; y < H2; ++y) {
+        for (int xx = 0; xx < W2; ++xx) {
+            float* dst = col.data() + (size_t)(y * W2 + xx) * K;
+            for (int c = 0; c < Cin; ++c) {
+                const float* ch = x.data() + (size_t)c * H * W;
+                dst[c * 4 + 0] = ch[(2 * y + 0) * W + (2 * xx + 0)];
+                dst[c * 4 + 1] = ch[(2 * y + 0) * W + (2 * xx + 1)];
+                dst[c * 4 + 2] = ch[(2 * y + 1) * W + (2 * xx + 0)];
+                dst[c * 4 + 3] = ch[(2 * y + 1) * W + (2 * xx + 1)];
+            }
+        }
+    }
+    std::vector<float> y_hwc((size_t)HW2 * Cout);
+    backend_->linearFp16(col.data(), w_h.data(), has_b ? b.data() : nullptr, y_hwc.data(), HW2, Cout, K);
+    out.resize((size_t)Cout * HW2);
+    for (int c = 0; c < Cout; ++c)
+        for (int p = 0; p < HW2; ++p)
+            out[(size_t)c * HW2 + p] = y_hwc[(size_t)p * Cout + c];
+}
+
+void Dl2DitEngine::runGroupNorm(const std::vector<float>& x, int C, int H, int W, int groups, float eps,
+                                const std::string& prefix, std::vector<float>& out) const {
+    std::vector<float> w, b;
+    loadGlobalF32(prefix + ".weight", w);
+    loadGlobalF32(prefix + ".bias", b);
+    const int HW = H * W;
+    const int cpg = C / groups;
+    out.resize((size_t)C * HW);
+    for (int g = 0; g < groups; ++g) {
+        double mean = 0.0;
+        const size_t cnt = (size_t)cpg * HW;
+        for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+            const float* xp = x.data() + (size_t)c * HW;
+            for (int p = 0; p < HW; ++p) mean += xp[p];
+        }
+        mean /= (double)cnt;
+        double var = 0.0;
+        for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+            const float* xp = x.data() + (size_t)c * HW;
+            for (int p = 0; p < HW; ++p) {
+                double d = xp[p] - mean;
+                var += d * d;
+            }
+        }
+        float inv = 1.0f / std::sqrt((float)(var / (double)cnt) + eps);
+        for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+            const float* xp = x.data() + (size_t)c * HW;
+            float* yp = out.data() + (size_t)c * HW;
+            float gw = w[c], gb = b[c];
+            for (int p = 0; p < HW; ++p) {
+                yp[p] = (xp[p] - (float)mean) * inv * gw + gb;
+            }
+        }
+    }
+}
+
+void Dl2DitEngine::runConvNeXtBlock(const std::vector<float>& x, int C, int H, int W,
+                                    const std::vector<float>& film_t,
+                                    const std::string& prefix, std::vector<float>& out) {
+    const int HW = H * W;
+    const int K = (int)hdr_.down_kernel; // 7
+    const int pad = K / 2;               // 3
+    const int hidden = C * (int)hdr_.down_ffn_ratio;
+
+    // 1. 7x7 depthwise conv
+    std::vector<float> dw_w, dw_b;
+    loadGlobalF32(prefix + ".dwconv.weight", dw_w);
+    loadGlobalF32(prefix + ".dwconv.bias", dw_b);
+    std::vector<float> h_hwc((size_t)HW * C);
+    for (int c = 0; c < C; ++c) {
+        const float* xc = x.data() + (size_t)c * HW;
+        const float* wc = dw_w.data() + (size_t)c * K * K;
+        float bias = dw_b[c];
+        for (int y = 0; y < H; ++y) {
+            for (int xx = 0; xx < W; ++xx) {
+                float acc = bias;
+                for (int ky = 0; ky < K; ++ky) {
+                    int iy = y + ky - pad;
+                    if (iy < 0 || iy >= H) continue;
+                    const float* xrow = xc + (size_t)iy * W;
+                    const float* wrow = wc + ky * K;
+                    for (int kx = 0; kx < K; ++kx) {
+                        int ix = xx + kx - pad;
+                        if (ix < 0 || ix >= W) continue;
+                        acc += xrow[ix] * wrow[kx];
+                    }
+                }
+                h_hwc[(size_t)(y * W + xx) * C + c] = acc;
+            }
+        }
+    }
+
+    // 2. LayerNorm(C, eps=1e-6) in NHWC
+    std::vector<float> ln_w, ln_b;
+    loadGlobalF32(prefix + ".norm.weight", ln_w);
+    loadGlobalF32(prefix + ".norm.bias", ln_b);
+    for (int p = 0; p < HW; ++p) {
+        float* vp = h_hwc.data() + (size_t)p * C;
+        float mean = 0.0f;
+        for (int c = 0; c < C; ++c) mean += vp[c];
+        mean /= (float)C;
+        float var = 0.0f;
+        for (int c = 0; c < C; ++c) { float d = vp[c] - mean; var += d * d; }
+        float inv = 1.0f / std::sqrt(var / (float)C + hdr_.norm_eps);
+        for (int c = 0; c < C; ++c) vp[c] = (vp[c] - mean) * inv * ln_w[c] + ln_b[c];
+    }
+
+    // 3. pw1 (C -> hidden) -> GELU -> pw2 (hidden -> C)
+    std::vector<uint16_t> pw1_w, pw2_w;
+    std::vector<float> pw1_b, pw2_b;
+    loadGlobalFp16(prefix + ".pw1.weight", pw1_w);
+    loadGlobalF32(prefix + ".pw1.bias", pw1_b);
+    loadGlobalFp16(prefix + ".pw2.weight", pw2_w);
+    loadGlobalF32(prefix + ".pw2.bias", pw2_b);
+
+    std::vector<float> mid((size_t)HW * hidden);
+    backend_->linearFp16(h_hwc.data(), pw1_w.data(), pw1_b.data(), mid.data(), HW, hidden, C);
+    for (float& v : mid) v = geluExact(v);
+    std::vector<float> y_hwc((size_t)HW * C);
+    backend_->linearFp16(mid.data(), pw2_w.data(), pw2_b.data(), y_hwc.data(), HW, C, hidden);
+
+    // 4. FiLM: SiLU(film_t) -> Linear(dim -> 2*C) -> scale, shift
+    std::vector<float> t_silu(film_t.size());
+    for (size_t i = 0; i < film_t.size(); ++i) t_silu[i] = silu(film_t[i]);
+    std::vector<uint16_t> film_w;
+    std::vector<float> film_b;
+    loadGlobalFp16(prefix + ".film.1.weight", film_w);
+    loadGlobalF32(prefix + ".film.1.bias", film_b);
+    std::vector<float> ss(2 * C);
+    backend_->linearFp16(t_silu.data(), film_w.data(), film_b.data(), ss.data(), 1, 2 * C, (int)hdr_.dim);
+
+    // 5. Permute back to CHW + FiLM + residual
+    out.resize((size_t)C * HW);
+    for (int c = 0; c < C; ++c) {
+        float sc = 1.0f + ss[c];
+        float sh = ss[C + c];
+        const float* xc = x.data() + (size_t)c * HW;
+        float* yc = out.data() + (size_t)c * HW;
+        for (int p = 0; p < HW; ++p) {
+            yc[p] = xc[p] + y_hwc[(size_t)p * C + c] * sc + sh;
+        }
+    }
+}
+
+void Dl2DitEngine::runDownWing(const float* latent_chw, int lat_h, int lat_w,
+                               const std::vector<float>& film_t,
+                               std::vector<float>& out_mid,
+                               std::vector<std::vector<float>>* skips_L0,
+                               std::vector<std::vector<float>>* skips_L1) {
+    const int C0 = (int)hdr_.down_width; // 384
+    const int D  = (int)hdr_.dim;        // 1152
+    std::vector<float> cur(latent_chw, latent_chw + (size_t)hdr_.in_ch * lat_h * lat_w);
+    std::vector<float> nxt;
+
+    // Stem: 1x1 conv (32 -> 384)
+    runConv1x1(cur, (int)hdr_.in_ch, C0, lat_h, lat_w, "dl2_patch_embed", nxt);
+    cur.swap(nxt);
+
+    // Level-0 Down
+    if (skips_L0) skips_L0->clear();
+    for (uint32_t b = 0; b < hdr_.down_blocks; ++b) {
+        runConvNeXtBlock(cur, C0, lat_h, lat_w, film_t, "dl2_down_blocks_L0." + std::to_string(b), nxt);
+        cur.swap(nxt);
+        if (skips_L0) skips_L0->push_back(cur);
+    }
+
+    // Downsample 0: GroupNorm(32) + Conv2x2 s2 (384 -> 384)
+    runGroupNorm(cur, C0, lat_h, lat_w, 32, 1e-5f, "dl2_downsample0.0", nxt);
+    runConv2x2Stride2(nxt, C0, C0, lat_h, lat_w, "dl2_downsample0.1", cur);
+    int h1 = lat_h / 2, w1 = lat_w / 2;
+
+    // Level-1 Down
+    if (skips_L1) skips_L1->clear();
+    for (uint32_t b = 0; b < hdr_.down_blocks; ++b) {
+        runConvNeXtBlock(cur, C0, h1, w1, film_t, "dl2_down_blocks_L1." + std::to_string(b), nxt);
+        cur.swap(nxt);
+        if (skips_L1) skips_L1->push_back(cur);
+    }
+
+    // Downsample 1: GroupNorm(32) + Conv2x2 s2 (384 -> 1152)
+    runGroupNorm(cur, C0, h1, w1, 32, 1e-5f, "dl2_downsample1.0", nxt);
+    runConv2x2Stride2(nxt, C0, D, h1, w1, "dl2_downsample1.1", out_mid);
+}
+
+void Dl2DitEngine::build3dMRope(int mid_h, int mid_w, const std::vector<std::pair<int, int>>& ref_grids,
+                                std::vector<float>& cos_tbl, std::vector<float>& sin_tbl) const {
+    const int hd = (int)hdr_.head_dim; // 32
+    const int half = hd / 2;           // 16
+    const int dt = (int)hdr_.rope_axes[0]; // 4
+    const int dh = (int)hdr_.rope_axes[1]; // 6
+    const int dw = (int)hdr_.rope_axes[2]; // 6
+    const float theta = hdr_.rope_theta;
+
+    auto invFreq = [&](int dim) {
+        std::vector<float> inv(dim);
+        for (int i = 0; i < dim; ++i) inv[i] = 1.0f / std::pow(theta, (float)i / (float)dim);
+        return inv;
+    };
+    auto inv_t = invFreq(dt);
+    auto inv_h = invFreq(dh);
+    auto inv_w = invFreq(dw);
+
+    auto appendGrid = [&](int gh, int gw, int t_idx) {
+        size_t old_sz = cos_tbl.size();
+        cos_tbl.resize(old_sz + (size_t)gh * gw * hd);
+        sin_tbl.resize(old_sz + (size_t)gh * gw * hd);
+        float* cp = cos_tbl.data() + old_sz;
+        float* sp = sin_tbl.data() + old_sz;
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                int p = y * gw + x;
+                float* c = cp + (size_t)p * hd;
+                float* s = sp + (size_t)p * hd;
+                int off = 0;
+                for (int i = 0; i < dt; ++i, ++off) {
+                    float a = (float)t_idx * inv_t[i];
+                    c[off] = c[off + half] = std::cos(a);
+                    s[off] = s[off + half] = std::sin(a);
+                }
+                for (int i = 0; i < dh; ++i, ++off) {
+                    float a = (float)y * inv_h[i];
+                    c[off] = c[off + half] = std::cos(a);
+                    s[off] = s[off + half] = std::sin(a);
+                }
+                for (int i = 0; i < dw; ++i, ++off) {
+                    float a = (float)x * inv_w[i];
+                    c[off] = c[off + half] = std::cos(a);
+                    s[off] = s[off + half] = std::sin(a);
+                }
+            }
+        }
+    };
+
+    cos_tbl.clear();
+    sin_tbl.clear();
+    appendGrid(mid_h, mid_w, 0);
+    for (size_t s = 0; s < ref_grids.size(); ++s) {
+        appendGrid(ref_grids[s].first, ref_grids[s].second, (int)hdr_.ref_t_scale * ((int)s + 1));
+    }
+}
+
+bool Dl2DitEngine::runStep(const float* z_chw, int lat_h, int lat_w,
+                           const float* text_embeds, const int32_t* text_mask, int l_text,
+                           const std::vector<RefLatentInput>& refs,
+                           float t_val,
+                           std::vector<float>& out_velocity_chw,
+                           StepTimings* timings,
+                           std::function<void(int, int)> layer_cb) {
+    if (!isLoaded()) return false;
+    if (lat_h % 4 != 0 || lat_w % 4 != 0) return false;
+
+    double t_all0 = nowMs();
+    const int D = (int)hdr_.dim;            // 1152
+    const int H1 = (int)hdr_.heads;         // 36
+    const int HD1 = (int)hdr_.head_dim;     // 32
+    const int H2 = (int)hdr_.cross_heads;   // 16
+    const int HD2 = (int)hdr_.cross_head_dim; // 72
+    const int MLP = (int)hdr_.mlp_dim;      // 2880
+    const int C0 = (int)hdr_.down_width;    // 384
+
+    // 1. Timestep embeddings (AdaLN-single + FiLM)
+    double t0 = nowMs();
+    std::vector<float> t_sin;
+    computeSinusoidalTimestep(t_val * hdr_.timestep_scale, 256, t_sin);
+
+    auto runLinearGlobal = [&](const std::vector<float>& in, int M, int N, int K,
+                               const std::string& prefix, std::vector<float>& out) {
+        std::vector<uint16_t> w; std::vector<float> b;
+        loadGlobalFp16(prefix + ".weight", w);
+        bool hb = loadGlobalF32(prefix + ".bias", b);
+        out.resize((size_t)M * N);
+        backend_->linearFp16(in.data(), w.data(), hb ? b.data() : nullptr, out.data(), M, N, K);
+    };
+
+    std::vector<float> t_emb1, t_emb2, timestep_proj;
+    runLinearGlobal(t_sin, 1, D, 256, "time_embed.emb.timestep_embedder.linear_1", t_emb1);
+    for (float& v : t_emb1) v = silu(v);
+    runLinearGlobal(t_emb1, 1, D, D, "time_embed.emb.timestep_embedder.linear_2", t_emb2);
+    std::vector<float> t_emb2_silu(D);
+    for (int i = 0; i < D; ++i) t_emb2_silu[i] = silu(t_emb2[i]);
+    runLinearGlobal(t_emb2_silu, 1, 6 * D, D, "time_embed.linear", timestep_proj);
+
+    std::vector<float> film_h, film_t;
+    runLinearGlobal(t_sin, 1, D, 256, "dl2_time_mlp.1", film_h);
+    for (float& v : film_h) v = silu(v);
+    runLinearGlobal(film_h, 1, D, D, "dl2_time_mlp.3", film_t);
+
+    // 2. Caption projection: pre-LN(1e-6) -> linear_1 -> GELU(tanh) -> linear_2 -> caption_norm(RMSNorm 1e-5)
+    std::vector<float> enc_ln((size_t)l_text * hdr_.caption_dim);
+    layerNormNoAffine(text_embeds, enc_ln.data(), l_text, (int)hdr_.caption_dim, 1e-6f);
+    std::vector<float> enc_h1, enc_h2;
+    runLinearGlobal(enc_ln, l_text, D, (int)hdr_.caption_dim, "caption_projection.linear_1", enc_h1);
+    for (float& v : enc_h1) v = geluTanh(v);
+    runLinearGlobal(enc_h1, l_text, D, D, "caption_projection.linear_2", enc_h2);
+    std::vector<float> cap_norm_w;
+    loadGlobalF32("caption_norm.weight", cap_norm_w);
+    rmsNorm1D(enc_h2.data(), cap_norm_w.data(), l_text, D, 1e-5f);
+
+    // 3. Down Wing (target + optional 1..4 references)
+    std::vector<float> mid_chw;
+    std::vector<std::vector<float>> skips_L0, skips_L1;
+    runDownWing(z_chw, lat_h, lat_w, film_t, mid_chw, &skips_L0, &skips_L1);
+
+    const int mid_h = lat_h / 4, mid_w = lat_w / 4;
+    const int target_tokens = mid_h * mid_w;
+
+    // Flatten target [D, mid_h, mid_w] -> [target_tokens, D]
+    std::vector<float> hidden((size_t)target_tokens * D);
+    for (int c = 0; c < D; ++c)
+        for (int p = 0; p < target_tokens; ++p)
+            hidden[(size_t)p * D + c] = mid_chw[(size_t)c * target_tokens + p];
+
+    std::vector<std::pair<int, int>> ref_grids;
+    for (const auto& rf : refs) {
+        if (!rf.data || rf.lat_h <= 0 || rf.lat_w <= 0) continue;
+        std::vector<float> r_mid;
+        runDownWing(rf.data, rf.lat_h, rf.lat_w, film_t, r_mid, nullptr, nullptr);
+        int rh = rf.lat_h / 4, rw = rf.lat_w / 4;
+        int rtok = rh * rw;
+        size_t old_sz = hidden.size();
+        hidden.resize(old_sz + (size_t)rtok * D);
+        float* dst = hidden.data() + old_sz;
+        for (int c = 0; c < D; ++c)
+            for (int p = 0; p < rtok; ++p)
+                dst[(size_t)p * D + c] = r_mid[(size_t)c * rtok + p];
+        ref_grids.emplace_back(rh, rw);
+    }
+
+    const int total_tokens = (int)(hidden.size() / D);
+    std::vector<float> rope_cos, rope_sin;
+    build3dMRope(mid_h, mid_w, ref_grids, rope_cos, rope_sin);
+
+    double down_ms = nowMs() - t0;
+
+    // 4. 20 Hybrid DiT Blocks (Layer-by-Layer Streaming!)
+    double io_ms = 0.0, comp_ms = 0.0;
+    std::vector<float> norm_h((size_t)total_tokens * D);
+    std::vector<float> Q((size_t)total_tokens * D), K((size_t)total_tokens * D), V((size_t)total_tokens * D);
+    std::vector<float> attn_out((size_t)total_tokens * D), proj_out((size_t)total_tokens * D);
+    std::vector<float> cQ((size_t)total_tokens * D), cK((size_t)l_text * D), cV((size_t)l_text * D);
+    std::vector<float> ff1((size_t)total_tokens * MLP), ff2((size_t)total_tokens * D);
+
+    for (uint32_t li = 0; li < hdr_.num_layers; ++li) {
+        double tio0 = nowMs();
+        off_t loff = (off_t)(hdr_.layers_offset + (uint64_t)li * hdr_.layer_stride);
+        if (!preadAll(fd_, layer_buf_.data(), (size_t)hdr_.layer_stride, loff)) return false;
+        evictPageCache(fd_, loff, (off_t)hdr_.layer_stride);
+        io_ms += nowMs() - tio0;
+
+        double tc0 = nowMs();
+        auto f32Ptr = [&](int idx) -> const float* {
+            return reinterpret_cast<const float*>(layer_buf_.data() + hdr_.layer_offsets[idx]);
+        };
+        auto fp16Ptr = [&](int idx) -> const uint16_t* {
+            return reinterpret_cast<const uint16_t*>(layer_buf_.data() + hdr_.layer_offsets[idx]);
+        };
+
+        // 4.1 AdaLN modulation
+        const float* sst = f32Ptr(L_SCALE_SHIFT);
+        std::vector<float> mod(6 * D);
+        for (int i = 0; i < 6 * D; ++i) mod[i] = sst[i] + timestep_proj[i];
+        const float* shift_msa = mod.data() + 0 * D;
+        const float* scale_msa = mod.data() + 1 * D;
+        const float* gate_msa  = mod.data() + 2 * D;
+        const float* shift_mlp = mod.data() + 3 * D;
+        const float* scale_mlp = mod.data() + 4 * D;
+        const float* gate_mlp  = mod.data() + 5 * D;
+
+        // 4.2 Self-Attention (Full or RoPE Linear)
+        layerNormNoAffine(hidden.data(), norm_h.data(), total_tokens, D, hdr_.norm_eps);
+        for (int t = 0; t < total_tokens; ++t) {
+            float* nh = norm_h.data() + (size_t)t * D;
+            for (int d = 0; d < D; ++d) nh[d] = nh[d] * (1.0f + scale_msa[d]) + shift_msa[d];
+        }
+
+        backend_->linearFp16(norm_h.data(), fp16Ptr(L_ATTN1_Q_W), nullptr, Q.data(), total_tokens, D, D);
+        backend_->linearFp16(norm_h.data(), fp16Ptr(L_ATTN1_K_W), nullptr, K.data(), total_tokens, D, D);
+        backend_->linearFp16(norm_h.data(), fp16Ptr(L_ATTN1_V_W), nullptr, V.data(), total_tokens, D, D);
+
+        // Per-head QK RMSNorm (eps=1e-6)
+        rmsNorm1D(Q.data(), f32Ptr(L_ATTN1_NORM_Q), total_tokens * H1, HD1, 1e-6f);
+        rmsNorm1D(K.data(), f32Ptr(L_ATTN1_NORM_K), total_tokens * H1, HD1, 1e-6f);
+
+        const bool is_full = ((hdr_.full_attn_mask >> li) & 1u) != 0u;
+        if (is_full) {
+            applyRopeInPlace(Q.data(), K.data(), rope_cos.data(), rope_sin.data(), total_tokens, H1, HD1);
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)HD1);
+            std::vector<float> scores(total_tokens);
+            for (int h = 0; h < H1; ++h) {
+                for (int i = 0; i < total_tokens; ++i) {
+                    const float* qi = Q.data() + ((size_t)i * H1 + h) * HD1;
+                    float mx = -1e30f;
+                    for (int j = 0; j < total_tokens; ++j) {
+                        const float* kj = K.data() + ((size_t)j * H1 + h) * HD1;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD1; ++d) dot += qi[d] * kj[d];
+                        dot *= inv_sqrt_d;
+                        scores[j] = dot;
+                        if (dot > mx) mx = dot;
+                    }
+                    float sum = 0.0f;
+                    for (int j = 0; j < total_tokens; ++j) {
+                        scores[j] = std::exp(scores[j] - mx);
+                        sum += scores[j];
+                    }
+                    float inv_sum = 1.0f / sum;
+                    float* oi = attn_out.data() + ((size_t)i * H1 + h) * HD1;
+                    std::memset(oi, 0, HD1 * sizeof(float));
+                    for (int j = 0; j < total_tokens; ++j) {
+                        float w = scores[j] * inv_sum;
+                        const float* vj = V.data() + ((size_t)j * H1 + h) * HD1;
+                        for (int d = 0; d < HD1; ++d) oi[d] += w * vj[d];
+                    }
+                }
+            }
+        } else {
+            // DreamLite2RoPELinearAttnProcessor:
+            // phi(x) = ELU(x) + 1; RoPE on numerator copies ONLY, raw phi on denominator.
+            for (float& v : Q) v = eluPlus1(v);
+            for (float& v : K) v = eluPlus1(v);
+            std::vector<float> Qr = Q, Kr = K;
+            applyRopeInPlace(Qr.data(), Kr.data(), rope_cos.data(), rope_sin.data(), total_tokens, H1, HD1);
+
+            std::vector<float> kv((size_t)HD1 * HD1);
+            std::vector<float> ksum(HD1);
+            for (int h = 0; h < H1; ++h) {
+                std::fill(kv.begin(), kv.end(), 0.0f);
+                std::fill(ksum.begin(), ksum.end(), 0.0f);
+                for (int j = 0; j < total_tokens; ++j) {
+                    const float* vj  = V.data()  + ((size_t)j * H1 + h) * HD1;
+                    const float* krj = Kr.data() + ((size_t)j * H1 + h) * HD1;
+                    const float* kj  = K.data()  + ((size_t)j * H1 + h) * HD1;
+                    for (int d = 0; d < HD1; ++d) ksum[d] += kj[d];
+                    for (int dv = 0; dv < HD1; ++dv) {
+                        float vv = vj[dv];
+                        float* kv_row = kv.data() + dv * HD1;
+                        for (int dk = 0; dk < HD1; ++dk) kv_row[dk] += vv * krj[dk];
+                    }
+                }
+                for (int i = 0; i < total_tokens; ++i) {
+                    const float* qri = Qr.data() + ((size_t)i * H1 + h) * HD1;
+                    const float* qi  = Q.data()  + ((size_t)i * H1 + h) * HD1;
+                    float den = 0.0f;
+                    for (int d = 0; d < HD1; ++d) den += qi[d] * ksum[d];
+                    if (den < 1e-6f) den = 1e-6f;
+                    float inv_den = 1.0f / den;
+                    float* oi = attn_out.data() + ((size_t)i * H1 + h) * HD1;
+                    for (int dv = 0; dv < HD1; ++dv) {
+                        const float* kv_row = kv.data() + dv * HD1;
+                        float num = 0.0f;
+                        for (int dk = 0; dk < HD1; ++dk) num += kv_row[dk] * qri[dk];
+                        oi[dv] = num * inv_den;
+                    }
+                }
+            }
+        }
+
+        backend_->linearFp16(attn_out.data(), fp16Ptr(L_ATTN1_OUT_W), f32Ptr(L_ATTN1_OUT_B), proj_out.data(), total_tokens, D, D);
+        for (int t = 0; t < total_tokens; ++t) {
+            float* hh = hidden.data() + (size_t)t * D;
+            const float* po = proj_out.data() + (size_t)t * D;
+            for (int d = 0; d < D; ++d) hh[d] += gate_msa[d] * po[d];
+        }
+
+        // 4.3 Cross-Attention (attn2: 16 heads x 72 dim)
+        backend_->linearFp16(hidden.data(), fp16Ptr(L_ATTN2_Q_W), f32Ptr(L_ATTN2_Q_B), cQ.data(), total_tokens, D, D);
+        backend_->linearFp16(enc_h2.data(), fp16Ptr(L_ATTN2_K_W), f32Ptr(L_ATTN2_K_B), cK.data(), l_text, D, D);
+        backend_->linearFp16(enc_h2.data(), fp16Ptr(L_ATTN2_V_W), f32Ptr(L_ATTN2_V_B), cV.data(), l_text, D, D);
+
+        rmsNorm1D(cQ.data(), f32Ptr(L_ATTN2_NORM_Q), total_tokens * H2, HD2, 1e-6f);
+        rmsNorm1D(cK.data(), f32Ptr(L_ATTN2_NORM_K), l_text * H2, HD2, 1e-6f);
+
+        {
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)HD2);
+            std::vector<float> scores(l_text);
+            for (int h = 0; h < H2; ++h) {
+                for (int i = 0; i < total_tokens; ++i) {
+                    const float* qi = cQ.data() + ((size_t)i * H2 + h) * HD2;
+                    float mx = -1e30f;
+                    for (int j = 0; j < l_text; ++j) {
+                        if (text_mask && text_mask[j] == 0) {
+                            scores[j] = -1e30f;
+                            continue;
+                        }
+                        const float* kj = cK.data() + ((size_t)j * H2 + h) * HD2;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD2; ++d) dot += qi[d] * kj[d];
+                        dot *= inv_sqrt_d;
+                        scores[j] = dot;
+                        if (dot > mx) mx = dot;
+                    }
+                    float sum = 0.0f;
+                    for (int j = 0; j < l_text; ++j) {
+                        scores[j] = (scores[j] <= -1e20f) ? 0.0f : std::exp(scores[j] - mx);
+                        sum += scores[j];
+                    }
+                    float inv_sum = sum > 0.0f ? (1.0f / sum) : 0.0f;
+                    float* oi = attn_out.data() + ((size_t)i * H2 + h) * HD2;
+                    std::memset(oi, 0, HD2 * sizeof(float));
+                    for (int j = 0; j < l_text; ++j) {
+                        float w = scores[j] * inv_sum;
+                        if (w == 0.0f) continue;
+                        const float* vj = cV.data() + ((size_t)j * H2 + h) * HD2;
+                        for (int d = 0; d < HD2; ++d) oi[d] += w * vj[d];
+                    }
+                }
+            }
+        }
+        backend_->linearFp16(attn_out.data(), fp16Ptr(L_ATTN2_OUT_W), f32Ptr(L_ATTN2_OUT_B), proj_out.data(), total_tokens, D, D);
+        for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += proj_out[i];
+
+        // 4.4 PlainFFN (fc1 -> GELU -> fc2)
+        layerNormNoAffine(hidden.data(), norm_h.data(), total_tokens, D, hdr_.norm_eps);
+        for (int t = 0; t < total_tokens; ++t) {
+            float* nh = norm_h.data() + (size_t)t * D;
+            for (int d = 0; d < D; ++d) nh[d] = nh[d] * (1.0f + scale_mlp[d]) + shift_mlp[d];
+        }
+        backend_->linearFp16(norm_h.data(), fp16Ptr(L_FF_FC1_W), f32Ptr(L_FF_FC1_B), ff1.data(), total_tokens, MLP, D);
+        for (float& v : ff1) v = geluExact(v);
+        backend_->linearFp16(ff1.data(), fp16Ptr(L_FF_FC2_W), f32Ptr(L_FF_FC2_B), ff2.data(), total_tokens, D, MLP);
+        for (int t = 0; t < total_tokens; ++t) {
+            float* hh = hidden.data() + (size_t)t * D;
+            const float* fo = ff2.data() + (size_t)t * D;
+            for (int d = 0; d < D; ++d) hh[d] += gate_mlp[d] * fo[d];
+        }
+
+        comp_ms += nowMs() - tc0;
+        if (layer_cb) layer_cb((int)li + 1, (int)hdr_.num_layers);
+    }
+
+    // 5. Up Wing (decode target prefix only!)
+    double tup0 = nowMs();
+    std::vector<float> cur((size_t)D * target_tokens);
+    for (int c = 0; c < D; ++c)
+        for (int p = 0; p < target_tokens; ++p)
+            cur[(size_t)c * target_tokens + p] = hidden[(size_t)p * D + c];
+
+    auto pixelShuffle2x = [](const std::vector<float>& in, int Cout, int H, int W, std::vector<float>& out) {
+        int H2 = H * 2, W2 = W * 2;
+        out.resize((size_t)Cout * H2 * W2);
+        for (int c = 0; c < Cout; ++c) {
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    int ic = (c * 2 + sy) * 2 + sx;
+                    const float* sp = in.data() + (size_t)ic * H * W;
+                    float* dp = out.data() + (size_t)c * H2 * W2;
+                    for (int y = 0; y < H; ++y)
+                        for (int x = 0; x < W; ++x)
+                            dp[(2 * y + sy) * W2 + (2 * x + sx)] = sp[y * W + x];
+                }
+            }
+        }
+    };
+
+    std::vector<float> tmp, nxt;
+    // Upsample1: 1152 -> 1536 -> PixelShuffle(2) -> [384, H/2, W/2]
+    runConv1x1(cur, D, C0 * 4, mid_h, mid_w, "dl2_upsample1.0", tmp);
+    pixelShuffle2x(tmp, C0, mid_h, mid_w, cur);
+    int h1 = mid_h * 2, w1 = mid_w * 2;
+
+    // Level-1 Up + reversed skips_L1
+    for (uint32_t b = 0; b < hdr_.up_blocks; ++b) {
+        const auto& sk = skips_L1[hdr_.up_blocks - 1 - b];
+        std::vector<float> cat(cur.size() + sk.size());
+        std::memcpy(cat.data(), cur.data(), cur.size() * sizeof(float));
+        std::memcpy(cat.data() + cur.size(), sk.data(), sk.size() * sizeof(float));
+        runConv1x1(cat, C0 * 2, C0, h1, w1, "dl2_skip_fuse_L1." + std::to_string(b), nxt);
+        runConvNeXtBlock(nxt, C0, h1, w1, film_t, "dl2_up_blocks_L1." + std::to_string(b), cur);
+    }
+
+    // Upsample0: 384 -> 1536 -> PixelShuffle(2) -> [384, H, W]
+    runConv1x1(cur, C0, C0 * 4, h1, w1, "dl2_upsample0.0", tmp);
+    pixelShuffle2x(tmp, C0, h1, w1, cur);
+
+    // Level-0 Up + reversed skips_L0
+    for (uint32_t b = 0; b < hdr_.up_blocks; ++b) {
+        const auto& sk = skips_L0[hdr_.up_blocks - 1 - b];
+        std::vector<float> cat(cur.size() + sk.size());
+        std::memcpy(cat.data(), cur.data(), cur.size() * sizeof(float));
+        std::memcpy(cat.data() + cur.size(), sk.data(), sk.size() * sizeof(float));
+        runConv1x1(cat, C0 * 2, C0, lat_h, lat_w, "dl2_skip_fuse_L0." + std::to_string(b), nxt);
+        runConvNeXtBlock(nxt, C0, lat_h, lat_w, film_t, "dl2_up_blocks_L0." + std::to_string(b), cur);
+    }
+
+    // Unpatch: 1x1 conv (384 -> 32)
+    runConv1x1(cur, C0, (int)hdr_.out_ch, lat_h, lat_w, "dl2_unpatch", out_velocity_chw);
+
+    double up_ms = nowMs() - tup0;
+    if (timings) {
+        timings->down_ms = down_ms;
+        timings->layers_io_ms = io_ms;
+        timings->layers_compute_ms = comp_ms;
+        timings->up_ms = up_ms;
+        timings->total_ms = nowMs() - t_all0;
+    }
+    return true;
+}
+
+}  // namespace dl2

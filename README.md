@@ -1,0 +1,99 @@
+# AndroidDreamLite2 — On-Device DreamLite2 with ASFT Layer-Streaming
+
+**[繁體中文 README (Traditional Chinese)](README_ZH.md)**
+
+On-device **Text-to-Image**, **Image-to-Image**, **Multi-Image Compose (up to 4 references)**, and **Interactive Sketch / Colored-Box Photo Editing** for Android (`com.scsonic.dreamlite2`), powered by **ByteDance DreamLite2-mobile (0.39B Hybrid DiT)**, **Qwen3.5-0.8B (W8A16)**, and **TAEF2 Tiny VAE (FP16)** in the **ASFT (`.asft`) layer-streaming format**.
+
+---
+
+## Why ASFT (`.asft`)? — Solving Mobile RAM Limits via Layer-by-Layer Streaming
+
+Mobile smartphones have strict per-process RAM budgets enforced by Android's LMKD (Low Memory Killer). Loading a full diffusion pipeline (Text Encoder + Hybrid DiT + VAE + high-res activations) all at once into RAM causes out-of-memory (OOM) crashes on many devices.
+
+**ASFT (Android-Optimized Streaming Format for Tensors)** is designed specifically to solve RAM exhaustion through **layer-by-layer streaming**:
+- **4KB Page-Aligned Per-Layer Blobs**: Each transformer layer in both the **Qwen3.5-0.8B Text Encoder** (24 layers) and **DreamLite2 Hybrid DiT** (20 layers, ~33 MiB/layer) is packed into a contiguous 4KB-aligned blob.
+- **Stream & Evict (`pread` + `posix_fadvise`)**: At runtime, the C++ engine reads **only 1 layer at a time** from UFS storage into a single reusable buffer, computes the layer, and immediately evicts the OS page cache (`POSIX_FADV_DONTNEED`). Peak resident RAM stays strictly bounded instead of growing with total model size.
+- **Zero-RAM Embedding Lookup**: Qwen3.5's `embed_tokens` table (`248,320 × 1024`) is stored row-wise in Q8_0 (1,088 bytes/token) and looked up directly from disk via `pread()` only for the active prompt tokens—never mapped into RAM.
+
+---
+
+## Model Architecture & Quantization
+
+| Component | Architecture | Precision | ASFT File | Size | Peak Streaming RAM |
+| :--- | :--- | :---: | :--- | :---: | :---: |
+| **Text Encoder** | Qwen3.5-0.8B Text-Only (18 GatedDeltaNet + 6 Full Attn, Vision Tower stripped) | **W8A16 (`Q8_0`)** | `qwen3.5-0.8b-q8.asft` | 763.9 MiB | ~40–60 MiB |
+| **DiT Backbone** | DreamLite2-mobile 0.39B Hybrid DiT (2 Full + 16 RoPE Linear + 2 Full, 4-step CFG-free) | **W16A16 (`FP16`)** | `dreamlite2-mobile-fp16.asft` | 739.7 MiB | ~120–180 MiB |
+| **VAE** | TAEF2 Tiny VAE (32-ch latent, 8× spatial scale) | **FP16** | `taef2-fp16.asft` | 5.1 MiB | ~30 MiB |
+| **Tokenizer** | Qwen2 / Qwen3.5 Byte-Level BPE | — | `tokenizer.json` | 12.2 MiB | ~15 MiB |
+
+Pre-converted ASFT weights host: [huggingface.co/evankuo/ASFT](https://huggingface.co/evankuo/ASFT/tree/main)
+
+---
+
+## Multi-Backend Hardware Acceleration
+
+One single `.asft` model set natively runs across all 4 compute backends (selectable in-app or via `Auto` detection):
+- **Qualcomm NPU (`QNN HTP` / Hexagon V73+)**: Compiles reusable HMX FP16 tiled `MatMul` graphs (`K={1152, 2880}`) dynamically via `libQnnHtp.so`.
+- **GPU — OpenCL (`Adreno / Mali`)**: Native FP16 (`cl_khr_fp16`) & W8A16 GEMM compute kernels.
+- **GPU — Vulkan 1.3 Compute**: Compiled SPIR-V (`GL_EXT_shader_16bit_storage`) W16A16 & W8A16 compute shaders.
+- **CPU (`ARM64 NEON + FP16`)**: Multi-threaded `vfmaq_f32` / `vcvt_f32_f16` fallback & small-tensor ops.
+
+---
+
+## Verified Qualcomm QCS8550 (Snapdragon 8 Gen 2) Showcase
+
+All images below were generated **100% on-device** on a **Qualcomm QCS8550 (`Aida3` / `kalama`)** using 4-step CFG-free inference:
+
+### 1. Text-to-Image across NPU, OpenCL, and Vulkan
+
+| Qualcomm QNN HTP NPU (512×512, `32.5s`) | OpenCL Adreno 740 (768×768, `103.0s`) | Vulkan 1.3 Adreno 740 (640×480, `62.5s`) |
+| :---: | :---: | :---: |
+| ![Tokyo Portrait NPU](docs/gallery/01_t2i_npu_tokyo.png) | ![Japanese Castle OpenCL](docs/gallery/02_t2i_opencl_castle.png) | ![Ramen Shop Vulkan](docs/gallery/03_t2i_vulkan_ramen.png) |
+
+### 2. Image-to-Image, Multi-Color Box Edit, Line Sketch Edit & Multi-Image Compose (QNN HTP NPU)
+
+| Mode | Input Annotation / Reference | On-Device Result (4-step QNN NPU) |
+| :--- | :---: | :---: |
+| **I2I Style Edit** (`53.3s`)<br>*"Transform into vibrant Japanese anime cel-shaded illustration"* | ![Input](docs/gallery/01_t2i_npu_tokyo.png) | ![Anime Edit](docs/gallery/04_i2i_anime_edit.png) |
+| **Multi-Color Box Mode** (`54.1s`)<br>*"In the red box, add gold-rimmed sunglasses. In the green box, change clothing to bright emerald green bomber jacket."* | ![Box Input](docs/gallery/05_box_input.png) | ![Box Result](docs/gallery/05_box_edit_result.png) |
+| **Line / Sketch Mode** (`53.6s`)<br>*"Generate a realistic cute black fluffy cat-ears headband following the blue drawn sketch."* | ![Sketch Input](docs/gallery/06_sketch_input.png) | ![Sketch Result](docs/gallery/06_sketch_edit_result.png) |
+| **Multi-Image Compose** (`73.2s`)<br>*"Place the woman from image 1 sitting happily inside the ramen shop from image 2, eating ramen."* | Ref 1 (`01`) + Ref 2 (`03`) | ![Compose Result](docs/gallery/07_compose_2ref.png) |
+
+---
+
+## Android App Features (`com.scsonic.dreamlite2`)
+
+- **Text-to-Image (T2I)**: Prompt input, resolution buckets (`512×512` up to `1408×704`), Steps, Seed, and Backend selector (`Auto` / `CPU` / `OpenCL` / `Vulkan` / `Qualcomm NPU`).
+- **Image-to-Image & 4-Reference Compose**: Up to **4 reference image slots** (`Ref 1`–`Ref 4`) with one-tap "Send to Edit" from generated outputs.
+- **Interactive Photo Editor (`InteractiveEditCanvasView`)**:
+  - **Line Mode**: Freehand sketch strokes with 8 colors and adjustable stroke width (lines stay purely visual without altering your prompt).
+  - **Box Mode**: Drag colored bounding boxes on the photo—automatically prompts you for what each colored box should do and appends `In the <color> box, ...` directly into the `Prompt`.
+- **ASFT Model Manager**: Resumable HuggingFace downloader (`evankuo/ASFT`) + local directory scanning for offline / `adb push` testing.
+- **Multilingual UI & About**: Built-in **English / 繁體中文 / 简体中文** switcher (preserving standard English technical terms), live hardware & backend capability probe, and license credits.
+
+---
+
+## Build & Model Conversion
+
+### 1. Convert Weights to ASFT
+```bash
+python3 converter/convert_dreamlite2_to_asft.py \
+  --qwen35-gguf models_src/Qwen3.5-0.8B-Q8_0.gguf \
+  --dit-st models_src/dreamlite2_mobile_dit.safetensors \
+  --vae-st models_src/dreamlite2_mobile_vae.safetensors \
+  --out-dir models_asft
+```
+
+### 2. Build Android APK & Push Models via ADB
+```bash
+./gradlew :app:assembleDebug
+./scripts/push_models.sh
+```
+
+---
+
+## Licenses & Credits
+- **DreamLite2**: ByteDance (`CC-BY-NC-4.0`) — [echrao.github.io/DreamLite2](https://echrao.github.io/DreamLite2/)
+- **Qwen3.5-0.8B**: Alibaba Qwen Team (`Apache-2.0`)
+- **TAEF2 / TAESD**: Ollin Boer Bohan (`MIT`)
+- **ASFT Container & Android Engine**: `com.scsonic.dreamlite2` (`Apache-2.0`)

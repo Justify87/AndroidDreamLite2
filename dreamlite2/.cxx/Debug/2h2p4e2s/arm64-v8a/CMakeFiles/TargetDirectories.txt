@@ -1,0 +1,3 @@
+/Users/scsonic/Documents/AndroidDreamLite2/dreamlite2/.cxx/Debug/2h2p4e2s/arm64-v8a/CMakeFiles/dreamlite2_jni.dir
+/Users/scsonic/Documents/AndroidDreamLite2/dreamlite2/.cxx/Debug/2h2p4e2s/arm64-v8a/CMakeFiles/edit_cache.dir
+/Users/scsonic/Documents/AndroidDreamLite2/dreamlite2/.cxx/Debug/2h2p4e2s/arm64-v8a/CMakeFiles/rebuild_cache.dir

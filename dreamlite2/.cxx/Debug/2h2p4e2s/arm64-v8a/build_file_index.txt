@@ -1,0 +1,1 @@
+/Users/scsonic/Documents/AndroidDreamLite2/dreamlite2/src/main/cpp/CMakeLists.txt

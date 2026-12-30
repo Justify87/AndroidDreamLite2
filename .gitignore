@@ -1,0 +1,25 @@
+# Gradle & Android
+.gradle/
+build/
+*/build/
+local.properties
+*.iml
+.idea/
+
+# Downloaded source weights & generated ASFT models (large binaries)
+models_src/
+models_asft/
+outputs_qcs8550/
+*.safetensors
+*.gguf
+*.asft
+*.bin
+*.ppm
+
+# Build artifacts
+cli/build/
+cli/build_arm64/
+*.o
+*.a
+*.so
+.DS_Store

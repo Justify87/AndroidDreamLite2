@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DreamLite2 ASFT</string>
+    <string name="tab_generate">Generate</string>
+    <string name="tab_models">Models</string>
+    <string name="tab_about">About</string>
+
+    <string name="mode_t2i">Text-to-Image</string>
+    <string name="mode_i2i">Image-to-Image / Compose</string>
+    <string name="mode_interactive">Sketch / Box Edit</string>
+
+    <string name="prompt_label">Prompt</string>
+    <string name="prompt_hint">Describe the image or edit instruction…</string>
+    <string name="resolution_label">Resolution</string>
+    <string name="steps_label">Steps</string>
+    <string name="seed_label">Seed</string>
+    <string name="backend_label">Backend</string>
+    <string name="btn_random">Random</string>
+    <string name="btn_generate">Generate</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_save">Save PNG</string>
+    <string name="btn_send_to_edit">Send to Edit</string>
+
+    <string name="ref_images_title">Reference Images (Up to 4)</string>
+    <string name="ref_slot_prefix">Ref</string>
+    <string name="ref_tap_add">+ Add</string>
+    <string name="ref_clear">Clear</string>
+    <string name="btn_open_canvas">Sketch / Box Edit (Ref 1)</string>
+
+    <string name="canvas_title">Interactive Photo Editor</string>
+    <string name="tool_line">Line Mode</string>
+    <string name="tool_box">Box Mode</string>
+    <string name="tool_undo">Undo</string>
+    <string name="tool_clear">Clear</string>
+    <string name="tool_apply">Apply &amp; Use</string>
+    <string name="brush_size_label">Stroke</string>
+    <string name="box_prompt_dialog_title">What to do in the %1$s box?</string>
+    <string name="box_prompt_dialog_hint">e.g. add a red rose / remove object / change to gold</string>
+    <string name="box_prompt_template">In the %1$s box, %2$s.</string>
+    <string name="btn_ok">Add to Prompt</string>
+    <string name="btn_skip">Skip</string>
+
+    <string name="color_red">red</string>
+    <string name="color_blue">blue</string>
+    <string name="color_green">green</string>
+    <string name="color_yellow">yellow</string>
+    <string name="color_purple">purple</string>
+    <string name="color_orange">orange</string>
+    <string name="color_white">white</string>
+    <string name="color_black">black</string>
+
+    <string name="models_title">ASFT Model Manager</string>
+    <string name="models_dir_label">Local Model Directory</string>
+    <string name="models_url_label">HuggingFace Base URL</string>
+    <string name="btn_download_models">Download ASFT Models</string>
+    <string name="btn_cancel_download">Cancel Download</string>
+    <string name="btn_scan_local">Refresh / Scan Local</string>
+    <string name="btn_delete_models">Delete Local Models</string>
+    <string name="status_ready">Ready</string>
+    <string name="status_missing">Missing</string>
+    <string name="models_not_ready_msg">ASFT models not found. Go to Models tab to download or push files into the local model directory.</string>
+
+    <string name="about_title">About DreamLite2 ASFT</string>
+    <string name="about_language_label">App Language</string>
+    <string name="about_hardware_title">Hardware &amp; Backends</string>
+    <string name="about_arch_title">Architecture &amp; Streaming</string>
+    <string name="about_arch_desc">• DiT: DreamLite2-mobile 0.39B Hybrid DiT (20 layers: 2 Full + 16 RoPE Linear + 2 Full, 4-step CFG-free, W16A16 ASFT Streaming)\n• Text Encoder: Qwen3.5-0.8B Text-Only (24 layers: 18 GatedDeltaNet + 6 Full, W8A16 Q8_0 ASFT Streaming, pread embeddings)\n• VAE: TAEF2 Tiny VAE (32-ch latent, FP16 ASFT)\n• Backends: CPU (ARM64 NEON), GPU (OpenCL / Vulkan), Qualcomm NPU (QNN HTP)</string>
+    <string name="about_license_title">Licenses &amp; Credits</string>
+    <string name="about_license_desc">• Package: com.scsonic.dreamlite2\n• DreamLite2 Model: ByteDance (CC-BY-NC-4.0)\n• Qwen3.5-0.8B: Alibaba Qwen Team (Apache-2.0)\n• TAEF2 / TAESD: Ollin Boer Bohan (MIT)\n• ASFT Container: evankuo/ASFT (Apache-2.0)</string>
+
+    <string name="saved_to_gallery">Saved to Gallery: %1$s</string>
+    <string name="status_loading">Loading ASFT models…</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_cancelled">Cancelled</string>
+    <string name="status_failed">Generation failed</string>
+</resources>

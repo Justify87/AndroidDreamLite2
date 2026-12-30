@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DreamLite2 ASFT</string>
+    <string name="tab_generate">生成</string>
+    <string name="tab_models">模型下載</string>
+    <string name="tab_about">About</string>
+
+    <string name="mode_t2i">文生圖 (T2I)</string>
+    <string name="mode_i2i">圖生圖 / 四圖參考</string>
+    <string name="mode_interactive">畫線 / 畫格子編輯</string>
+
+    <string name="prompt_label">Prompt</string>
+    <string name="prompt_hint">輸入畫面描述或編輯指令（中英皆可）…</string>
+    <string name="resolution_label">Resolution</string>
+    <string name="steps_label">Steps</string>
+    <string name="seed_label">Seed</string>
+    <string name="backend_label">Backend</string>
+    <string name="btn_random">隨機</string>
+    <string name="btn_generate">開始生成</string>
+    <string name="btn_cancel">取消</string>
+    <string name="btn_save">儲存 PNG</string>
+    <string name="btn_send_to_edit">送去編輯</string>
+
+    <string name="ref_images_title">參考圖（最多 4 張）</string>
+    <string name="ref_slot_prefix">Ref</string>
+    <string name="ref_tap_add">+ 選圖</string>
+    <string name="ref_clear">清除</string>
+    <string name="btn_open_canvas">開啟畫線 / 畫格子編輯 (Ref 1)</string>
+
+    <string name="canvas_title">互動照片快速編輯</string>
+    <string name="tool_line">畫線模式</string>
+    <string name="tool_box">畫格子模式</string>
+    <string name="tool_undo">復原</string>
+    <string name="tool_clear">清空</string>
+    <string name="tool_apply">套用到 Ref 1</string>
+    <string name="brush_size_label">粗細</string>
+    <string name="box_prompt_dialog_title">%1$s格子要做什麼？</string>
+    <string name="box_prompt_dialog_hint">例如：加上一朵紅玫瑰 / 移除物體 / 改成金色</string>
+    <string name="box_prompt_template">In the %1$s box, %2$s.</string>
+    <string name="btn_ok">加入 Prompt</string>
+    <string name="btn_skip">略過</string>
+
+    <string name="color_red">紅色 (red)</string>
+    <string name="color_blue">藍色 (blue)</string>
+    <string name="color_green">綠色 (green)</string>
+    <string name="color_yellow">黃色 (yellow)</string>
+    <string name="color_purple">紫色 (purple)</string>
+    <string name="color_orange">橘色 (orange)</string>
+    <string name="color_white">白色 (white)</string>
+    <string name="color_black">黑色 (black)</string>
+
+    <string name="models_title">ASFT 模型管理與下載</string>
+    <string name="models_dir_label">本機模型目錄 (Local Path)</string>
+    <string name="models_url_label">HuggingFace 下載來源 URL</string>
+    <string name="btn_download_models">下載 ASFT 模型</string>
+    <string name="btn_cancel_download">取消下載</string>
+    <string name="btn_scan_local">重新掃描本機檔案</string>
+    <string name="btn_delete_models">刪除本機模型</string>
+    <string name="status_ready">已就緒</string>
+    <string name="status_missing">尚未下載</string>
+    <string name="models_not_ready_msg">尚未找到 ASFT 模型檔案，請先至「模型下載」頁面下載，或以 adb push 放入本機模型目錄。</string>
+
+    <string name="about_title">About DreamLite2 ASFT</string>
+    <string name="about_language_label">介面語言 (Language)</string>
+    <string name="about_hardware_title">硬體與推論 Backend</string>
+    <string name="about_arch_title">架構與 Layer Streaming</string>
+    <string name="about_arch_desc">• DiT: DreamLite2-mobile 0.39B Hybrid DiT（20 層：2 Full + 16 RoPE Linear + 2 Full，4-step CFG-free，W16A16 ASFT Streaming）\n• Text Encoder: Qwen3.5-0.8B 純文字（24 層：18 GatedDeltaNet + 6 Full，W8A16 Q8_0 ASFT Streaming，pread 查表）\n• VAE: TAEF2 Tiny VAE（32-ch latent，FP16 ASFT）\n• Backends: CPU (ARM64 NEON)、GPU (OpenCL / Vulkan)、Qualcomm NPU (QNN HTP)</string>
+    <string name="about_license_title">授權與致謝 (Licenses)</string>
+    <string name="about_license_desc">• Package: com.scsonic.dreamlite2\n• DreamLite2 Model: ByteDance (CC-BY-NC-4.0)\n• Qwen3.5-0.8B: Alibaba Qwen Team (Apache-2.0)\n• TAEF2 / TAESD: Ollin Boer Bohan (MIT)\n• ASFT Container: evankuo/ASFT (Apache-2.0)</string>
+
+    <string name="saved_to_gallery">已儲存至相簿：%1$s</string>
+    <string name="status_loading">正在載入 ASFT 模型…</string>
+    <string name="status_idle">待命</string>
+    <string name="status_cancelled">已取消</string>
+    <string name="status_failed">生成失敗</string>
+</resources>

@@ -1,0 +1,11 @@
+# ninja log v5
+1	951	1798647307273899467	CMakeFiles/dreamlite2_jni.dir/engine/cl_loader.cpp.o	e9a773bd14657026
+1	1054	1798647307367259965	CMakeFiles/dreamlite2_jni.dir/engine/vk_loader.cpp.o	15c0ba19f4b61fa9
+0	1364	1798647307678924152	CMakeFiles/dreamlite2_jni.dir/dreamlite2_jni.cpp.o	fd97c5876c35f09b
+2	1533	1798647307853204978	CMakeFiles/dreamlite2_jni.dir/engine/dl2_pipeline.cpp.o	b17e9be21ef05735
+2	1709	1798647308028823683	CMakeFiles/dreamlite2_jni.dir/engine/qwen35_te.cpp.o	22e91c0beffd7a20
+1	1779	1798647308097608177	CMakeFiles/dreamlite2_jni.dir/engine/gemm_backend.cpp.o	b4f4e9185f3eb1d1
+1	1838	1798647308156297176	CMakeFiles/dreamlite2_jni.dir/engine/qwen2_tokenizer.cpp.o	613f6a2085ceb738
+2	2330	1798647308647696542	CMakeFiles/dreamlite2_jni.dir/engine/dl2_dit_engine.cpp.o	9ffd30df3744697a
+2	2388	1798647308706706043	CMakeFiles/dreamlite2_jni.dir/engine/taef2_vae.cpp.o	ba46b8530ea5039d
+2388	2438	1798647308762234406	/Users/scsonic/Documents/AndroidDreamLite2/dreamlite2/build/intermediates/cxx/Debug/2h2p4e2s/obj/arm64-v8a/libdreamlite2_jni.so	4b94d0c7f6021b9c
