@@ -2,9 +2,6 @@ name: APK bauen
 
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/elegant-goldberg-r2octf]
-    paths: ['app/**', 'dreamlite2/**', '.github/workflows/build-apk.yml']
 
 permissions:
   contents: write
