@@ -1,0 +1,93 @@
+name: Modelle erzeugen
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/elegant-goldberg-r2octf]
+    paths: ['converter/**', '.github/workflows/build-models.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TAG: models-v1   # muss zu ModelDownloader.DEFAULT_BASE_URL passen
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Python-Pakete installieren
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy safetensors gguf
+          "$RUNNER_TEMP/venv/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Originalmodelle laden und Prüfsummen vergleichen
+        run: |
+          set -euo pipefail
+          mkdir -p models_src models_asft
+          DL2=https://huggingface.co/ByteDance/DreamLite2/resolve/main/DreamLite2-mobile
+          # unsloth: Tensornamen passen zum Konverter (attn_qkv/attn_gate/ssm_alpha/ssm_beta getrennt).
+          # Die GGUF von ggml-org fasst diese Tensoren zusammen und funktioniert hier nicht.
+          GGUF=https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q8_0.gguf
+          get() { curl -fsSL --retry 5 -o "$1" "$2"; }
+          get models_src/dit.safetensors "$DL2/transformer/diffusion_pytorch_model.safetensors"
+          get models_src/vae.safetensors "$DL2/vae/diffusion_pytorch_model.safetensors"
+          get models_src/qwen.gguf "$GGUF"
+          get models_asft/tokenizer.json "$DL2/tokenizer/tokenizer.json"
+          get models_asft/LICENSE-DreamLite2.txt "$DL2/LICENSE"
+          sha256sum -c <<'EOF'
+          f6c937379abffbf966cef8a56665aa27aa4d34a76ea6916d72f3aa2072e109c7  models_src/dit.safetensors
+          701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a  models_src/vae.safetensors
+          0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c  models_src/qwen.gguf
+          5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  models_asft/tokenizer.json
+          EOF
+
+      - name: Umwandeln
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" converter/convert_dreamlite2_to_asft.py \
+            --qwen35-gguf models_src/qwen.gguf \
+            --dit-st models_src/dit.safetensors \
+            --vae-st models_src/vae.safetensors \
+            --out-dir models_asft
+
+      - name: Ergebnis prüfen
+        run: |
+          set -euo pipefail
+          cd models_asft
+          check() { # Datei, Kennung, Mindestgröße (wie DreamLite2Engine.EXPECTED_MIN_BYTES)
+            [ "$(head -c 8 "$1")" = "$2" ] || { echo "::error::$1: falsche Kennung"; exit 1; }
+            s=$(stat -c %s "$1"); [ "$s" -ge "$3" ] && [ "$s" -lt 2147483648 ] || { echo "::error::$1: Größe $s"; exit 1; }
+          }
+          check taef2-fp16.asft ASFTFVAE 4000000
+          check qwen3.5-0.8b-q8.asft ASFTQ35T 500000000
+          check dreamlite2-mobile-fp16.asft ASFTDL2D 500000000
+          sha256sum tokenizer.json *.asft | tee SHA256SUMS.txt
+          ls -l
+
+      - name: Als Release ablegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          Modelldateien für die App AndroidDreamLite2. Die App lädt sie selbst herunter.
+
+          **Lizenz: CC-BY-NC-4.0, nur nicht-kommerzielle Nutzung.** https://creativecommons.org/licenses/by-nc/4.0/
+
+          | Datei | Quelle | Lizenz |
+          | --- | --- | --- |
+          | dreamlite2-mobile-fp16.asft | [ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) (DreamLite2-mobile) | CC-BY-NC-4.0 |
+          | taef2-fp16.asft | ByteDance/DreamLite2 (VAE), beruht auf TAEF2 von Ollin Boer Bohan | CC-BY-NC-4.0 / MIT |
+          | qwen3.5-0.8b-q8.asft | Qwen3.5-0.8B (Alibaba Qwen), [Q8_0-GGUF von unsloth](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) | Apache-2.0 |
+          | tokenizer.json | ByteDance/DreamLite2, identisch mit Qwen3.5-0.8B | Apache-2.0 |
+
+          Änderung gegenüber den Originalen: in das ASFT-Format umgewandelt (`converter/convert_dreamlite2_to_asft.py`).
+          EOF
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --title "Modelldateien für DreamLite2 (CC-BY-NC-4.0)" --notes-file notes.md --latest=false
+          gh release upload "$TAG" --clobber models_asft/tokenizer.json models_asft/*.asft \
+            models_asft/SHA256SUMS.txt models_asft/LICENSE-DreamLite2.txt

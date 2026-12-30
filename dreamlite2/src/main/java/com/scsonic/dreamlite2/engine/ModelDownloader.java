@@ -9,12 +9,12 @@ import java.net.URL;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Resumable HuggingFace ASFT downloader for evankuo/ASFT (dreamlite2/ directory).
+ * Resumable ASFT model downloader (files are built by .github/workflows/build-models.yml).
  */
 public class ModelDownloader {
 
     public static final String DEFAULT_BASE_URL =
-            "https://huggingface.co/evankuo/ASFT/resolve/main/dreamlite2/";
+            "https://github.com/Justify87/AndroidDreamLite2/releases/download/models-v1/";
 
     public interface Listener {
         void onFileProgress(String filename, int fileIndex, int totalFiles, long downloadedBytes, long totalBytes);
