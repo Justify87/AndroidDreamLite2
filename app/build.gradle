@@ -38,7 +38,8 @@ android {
 
     packagingOptions {
         jniLibs {
-            useLegacyPackaging false
+            // Libs must be extracted to nativeLibraryDir: the Hexagon DSP loads the QNN Skel by file path.
+            useLegacyPackaging true
         }
     }
 
@@ -50,6 +51,8 @@ android {
 
 dependencies {
     implementation project(':dreamlite2')
+    // Keep in step with dreamlite2/src/main/cpp/include/QNN (SDK 2.53, QNN API 2.42).
+    implementation 'com.qualcomm.qti:qnn-runtime:2.53.0'
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'com.google.android.material:material:1.12.0'
 }

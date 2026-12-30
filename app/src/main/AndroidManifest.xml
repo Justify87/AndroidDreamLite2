@@ -11,6 +11,11 @@
         android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.DreamLite2">
+        <!-- libQnnHtpV*Stub.so links against this vendor library (required for targetSdk 31+). -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -1,0 +1,22 @@
+name: probe
+on:
+  push:
+    branches: [claude/elegant-goldberg-r2octf]
+    paths: ['.github/workflows/probe.yml']
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          j() { echo "=== $1"; curl -sSL -w '\nHTTP %{http_code}\n' "$1" | head -c "${2:-6000}"; echo; }
+          H=https://huggingface.co
+          for r in evankuo/ASFT ByteDance/DreamLite2 Qwen/Qwen3.5-0.8B; do
+            j "$H/api/models/$r/tree/main?recursive=true" 15000
+          done
+          for f in tokenizer.json taef2-fp16.asft qwen3.5-0.8b-q8.asft dreamlite2-mobile-fp16.asft; do
+            for d in dreamlite2/ ""; do echo "$d$f $(curl -sIL -o /dev/null -w '%{http_code}' $H/evankuo/ASFT/resolve/main/$d$f)"; done
+          done
+          j "$H/api/models?author=evankuo&limit=50" 4000
+          j "$H/api/models?search=Qwen3.5-0.8B-GGUF&limit=30" 8000
+          for r in unsloth/Qwen3.5-0.8B-GGUF ggml-org/Qwen3.5-0.8B-GGUF bartowski/Qwen_Qwen3.5-0.8B-GGUF; do j "$H/api/models/$r/tree/main" 9000; done
+          j "$H/ByteDance/DreamLite2/raw/main/README.md" 9000
